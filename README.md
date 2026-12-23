@@ -16,7 +16,8 @@ Portable **BepInEx 5 + Harmony** mod for **Zeepkist** (Windows & Linux, zero Zee
   - Revives broken wheels, clears `DamageCarScript` velocity/collision history, resets monorail/inverted controls/paraglider state, and resets `ReadyToReset` state.
 - Full clean respawn when crashed or finished (destroys death camera/unparented character and old ragdoll).
 - Incomplete finishes (missing checkpoints) are not recorded as PBs.
-- Press **`F9`** to end the current round early and proceed to results.
+- Press **`F9`** to end the current round early; once `TIME'S UP!` finishes finalizing, press your **`Reset`** key or **`F9`** again to open results.
+- Automatically clears round state, hides the HUD, restores quality settings, and resets profiler counters on level restart, Pause → Quit, or any scene change.
 
 ### Split-Screen Performance Optimizations
 - **`LodOptimizerModule.cs`**: Cached, zero-allocation `LODManager.Update` replacement with inline AABB distance checks and dirty-checking for mesh LOD tier and shadow casting mode.

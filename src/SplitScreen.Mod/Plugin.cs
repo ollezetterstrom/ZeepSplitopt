@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
@@ -8,11 +9,12 @@ using HarmonyLib;
 using TMPro;
 using UnityEngine;
 using UnityEngine.Events;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 namespace SplitScreenTimeAttack;
 
-[BepInPlugin("local.zeepkist.splitscreentimeattack", "SplitScreen Time Attack", "0.12.0")]
+[BepInPlugin("local.zeepkist.splitscreentimeattack", "SplitScreen Time Attack", "0.12.1")]
 public class Plugin : BaseUnityPlugin
 {
     internal static ManualLogSource Log;
@@ -30,6 +32,7 @@ public class Plugin : BaseUnityPlugin
     internal static float RoundTimeRemaining;
     internal static bool RoundActive;
     internal static bool EndingRoundNow;
+    internal static bool QuittingNow;
 
     private static readonly Dictionary<int, float> LastRespawnTime = new();
     private static readonly HashSet<int> LoggedDeathForCurrentLife = new();
@@ -50,6 +53,7 @@ public class Plugin : BaseUnityPlugin
     private static readonly FieldInfo GmSpawnsField = AccessTools.Field(typeof(GameMaster), "spawns");
     private static readonly FieldInfo GmNoStartsField = AccessTools.Field(typeof(GameMaster), "noStarts");
     private static readonly FieldInfo GmRoundEndCheck2Field = AccessTools.Field(typeof(GameMaster), "roundEndCheck2");
+    private static readonly MethodInfo GmEndRound2Method = AccessTools.Method(typeof(GameMaster), "EndRound2");
 
     private static readonly FieldInfo RtrMasterField = AccessTools.Field(typeof(ReadyToReset), "master");
     private static readonly FieldInfo RtrIndexField = AccessTools.Field(typeof(ReadyToReset), "index");
@@ -172,7 +176,40 @@ public class Plugin : BaseUnityPlugin
 
         _harmony = new Harmony("local.zeepkist.splitscreentimeattack");
         _harmony.PatchAll();
-        Log.LogInfo($"Phase 12 (Pause HUD Hide + Full Instant Reset + Camera/Wheel/Settings Fixes) loaded OK! Enabled={TimeAttackEnabled.Value}, RoundDuration={RoundDurationSeconds.Value}s");
+        SceneManager.activeSceneChanged += OnActiveSceneChanged;
+        Log.LogInfo($"Phase 12.1 (Scene/Menu Cleanup + Clear End-Round Flow + FOV Snap) loaded OK! Enabled={TimeAttackEnabled.Value}, RoundDuration={RoundDurationSeconds.Value}s");
+    }
+
+    private void OnDestroy()
+    {
+        SceneManager.activeSceneChanged -= OnActiveSceneChanged;
+    }
+
+    private static void OnActiveSceneChanged(Scene oldScene, Scene newScene)
+    {
+        ClearRoundState($"scene changed -> {newScene.name}");
+    }
+
+    internal static void ClearRoundState(string reason)
+    {
+        bool hadState = RoundActive || EndingRoundNow || ActiveMaster != null || BestTimes.Count > 0;
+        ActiveMaster = null;
+        RoundActive = false;
+        EndingRoundNow = false;
+        QuittingNow = false;
+        RoundTimeRemaining = 0f;
+        BestTimes.Clear();
+        FinishCounts.Clear();
+        CurrentRunFrozenTime.Clear();
+        LastRespawnTime.Clear();
+        LoggedDeathForCurrentLife.Clear();
+        CachedCarColliders.Clear();
+        _loggedCameraResetDiag = false;
+        HideGameplayHud();
+        AdaptiveQualityModule.Restore();
+        ProfilerModule.ResetForNewRound();
+        if (hadState && Log != null)
+            Log.LogInfo($"[Phase 12.1] Cleared round state ({reason})");
     }
 
     internal static bool IsSplitScreenTimeAttack()
@@ -350,7 +387,7 @@ public class Plugin : BaseUnityPlugin
 
     private static bool ShouldHideHud(GameMaster master)
     {
-        if (master == null) return true;
+        if (QuittingNow || master == null) return true;
         if (master.pauseMenuHandler != null && master.pauseMenuHandler.IsPaused) return true;
         if (master.isPhotoMode) return true;
         if (master.RaceResultsUI != null && master.RaceResultsUI.IsOpen) return true;
@@ -423,6 +460,8 @@ public class Plugin : BaseUnityPlugin
         RoundTimeRemaining = Mathf.Max(10f, RoundDurationSeconds.Value);
         RoundActive = IsSplitScreenTimeAttack();
         EndingRoundNow = false;
+        QuittingNow = false;
+        ProfilerModule.ResetForNewRound();
 
         EnsureHud();
         if (RoundActive)
@@ -433,7 +472,7 @@ public class Plugin : BaseUnityPlugin
                 CachedCarColliders[i] = CollectCarColliders(car);
                 RegisterCarSnapshot(car);
             }
-            Log.LogInfo($"[Phase 8] Started Time Attack round: {RoundTimeRemaining:F0}s, players={master.carSetups.Count}");
+            Log.LogInfo($"[Phase 12.1] Started Time Attack round: {RoundTimeRemaining:F0}s, players={master.carSetups.Count}");
         }
         else
         {
@@ -502,19 +541,43 @@ public class Plugin : BaseUnityPlugin
         }
     }
 
+    private static string GetPrimaryResetKeyName(GameMaster master)
+    {
+        if (master != null && master.carSetups.Count > 0 && master.carSetups[0]?.cc?.ResetAction != null)
+        {
+            string key = master.carSetups[0].cc.ResetAction.GetLocalizedName();
+            if (!string.IsNullOrEmpty(key)) return key;
+        }
+        return "Reset";
+    }
+
     internal static void TickRoundAndResets(GameMaster master)
     {
-        if (master == null || master.IsRestartDebounce("TimeAttackPoll"))
+        if (QuittingNow || master == null || master.IsRestartDebounce("TimeAttackPoll"))
             return;
 
         ActiveMaster = master;
 
-        if (master.GetRoundEnded() || !RoundActive)
-            return;
-
         if ((master.pauseMenuHandler != null && master.pauseMenuHandler.IsPaused)
             || master.isPhotoMode
             || (PlayerManager.Instance != null && PlayerManager.Instance.currentOpenSettingsMenu != null))
+            return;
+
+        // Allow pressing F9 a second time (in addition to Reset) once results are ready after TIME'S UP!
+        if (EndingRoundNow && !IsRoundEndCheck2(master))
+        {
+            if (master.allowDoingResultsScreen && Input.GetKeyDown(KeyCode.F9) && GmEndRound2Method != null)
+            {
+                if (GmEndRound2Method.Invoke(master, null) is IEnumerator routine)
+                {
+                    Log.LogInfo("[Phase 12.1] F9 pressed on TIME'S UP screen -> opening results");
+                    master.StartCoroutine(routine);
+                }
+            }
+            return;
+        }
+
+        if (master.GetRoundEnded() || !RoundActive)
             return;
 
         RoundTimeRemaining = Mathf.Max(0f, RoundTimeRemaining - Time.deltaTime);
@@ -575,7 +638,10 @@ public class Plugin : BaseUnityPlugin
         {
             _timerMainText.text = "TIME'S UP!";
             _timerMainText.color = AccentGold;
-            _timerSubText.text = "Press [Reset] for Results";
+            if (ActiveMaster.allowDoingResultsScreen)
+                _timerSubText.text = $"Press [{GetPrimaryResetKeyName(ActiveMaster)}] or [F9] for Results";
+            else
+                _timerSubText.text = "Finalizing results...";
             _timerSubText.color = Color.white;
         }
         else
@@ -584,7 +650,7 @@ public class Plugin : BaseUnityPlugin
             int secs = Mathf.FloorToInt(RoundTimeRemaining % 60f);
             _timerMainText.text = $"{mins:00}:{secs:00}";
             _timerMainText.color = RoundTimeRemaining <= 15f ? AccentGold : Color.white;
-            _timerSubText.text = "TIME ATTACK  •  F9: End";
+            _timerSubText.text = "TIME ATTACK  •  F9: End Round";
             _timerSubText.color = AccentGold;
         }
 
@@ -783,6 +849,12 @@ public class Plugin : BaseUnityPlugin
             if (childFollowers[f] == null || childFollowers[f] == primaryFollower) continue;
             ResetSingleFollower(childFollowers[f], lookRot, noStarts);
             followersReset++;
+        }
+
+        if (car.theCamera != null && PlayerManager.Instance?.instellingen?.Settings != null)
+        {
+            var settings = PlayerManager.Instance.instellingen.Settings;
+            car.theCamera.fieldOfView = noStarts ? settings.fov_slow_flying : settings.fov_slow;
         }
 
         if (!_loggedCameraResetDiag)
@@ -1197,6 +1269,27 @@ internal static class Patch_SpawnPlayers
     private static void Postfix(GameMaster __instance)
     {
         Plugin.StartNewRound(__instance);
+    }
+}
+
+[HarmonyPatch(typeof(GameMaster), "RestartLevel")]
+internal static class Patch_GameMaster_RestartLevel
+{
+    private static void Prefix(GameMaster __instance)
+    {
+        if (__instance != null && !__instance.restartDebouce && !__instance.loadNewLevel)
+            Plugin.ClearRoundState("level restart");
+    }
+}
+
+[HarmonyPatch(typeof(PauseMenuUI), "OnQuit")]
+internal static class Patch_PauseMenuUI_OnQuit
+{
+    private static void Prefix()
+    {
+        Plugin.QuittingNow = true;
+        Plugin.ClearRoundState("pause menu quit");
+        Plugin.QuittingNow = true;
     }
 }
 

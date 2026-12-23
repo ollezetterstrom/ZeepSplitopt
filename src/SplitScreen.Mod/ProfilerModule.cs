@@ -66,6 +66,18 @@ internal static class ProfilerModule
         _respawnCount++;
     }
 
+    public static void ResetForNewRound()
+    {
+        Stats.Clear();
+        _ringIndex = 0;
+        _ringCount = 0;
+        _lastRespawnMs = 0;
+        _respawnCount = 0;
+        LodOptimizerModule.TotalProcessed = 0;
+        LodOptimizerModule.TotalMeshUpdates = 0;
+        LodOptimizerModule.TotalShadowUpdates = 0;
+    }
+
     public static void EnsureStarted()
     {
         if (_recordersStarted) return;

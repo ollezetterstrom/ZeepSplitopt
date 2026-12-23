@@ -3,7 +3,7 @@
     <TargetFramework>net472</TargetFramework>
     <AssemblyName>SplitScreenTimeAttack</AssemblyName>
     <RootNamespace>SplitScreenTimeAttack</RootNamespace>
-    <Version>0.12.0</Version>
+    <Version>0.12.1</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
   </PropertyGroup>
