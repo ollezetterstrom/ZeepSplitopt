@@ -1,0 +1,20 @@
+# Build outputs
+bin/
+obj/
+artifacts/
+*.dll
+*.pdb
+
+# Local overrides & IDE files
+Directory.Build.props.user
+*.user
+*.suo
+.vs/
+.idea/
+.vscode/
+.DS_Store
+
+# Logs & profiler dumps
+LogOutput.log
+*.log
+SplitScreenProfiler/

@@ -1,0 +1,13 @@
+<Project>
+  <!-- Optional local override (gitignored): set <ZeepkistDir> here to avoid passing it every build -->
+  <Import Project="$(MSBuildThisFileDirectory)Directory.Build.props.user" Condition="Exists('$(MSBuildThisFileDirectory)Directory.Build.props.user')" />
+
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Deterministic>true</Deterministic>
+    <ZeepkistDir Condition="'$(ZeepkistDir)' == '' and '$(ZEEPKIST_DIR)' != ''">$(ZEEPKIST_DIR)</ZeepkistDir>
+    <GameManagedDir>$(ZeepkistDir)/Zeepkist_Data/Managed</GameManagedDir>
+    <BepInExCoreDir>$(ZeepkistDir)/BepInEx/core</BepInExCoreDir>
+  </PropertyGroup>
+</Project>
