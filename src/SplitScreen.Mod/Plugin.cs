@@ -35,6 +35,8 @@ public class Plugin : BaseUnityPlugin
     internal static bool EndingRoundNow;
     internal static bool QuittingNow;
     private static bool _finalRoundSoundTriggered;
+    internal static bool ResultsAlreadyFinalized;
+    private static float _endingRoundStartedAt;
 
     internal static readonly HashSet<int> OvertimeLockedOut = new();
     internal static readonly Dictionary<int, string> OvertimeLockReason = new();
@@ -64,6 +66,8 @@ public class Plugin : BaseUnityPlugin
     private static readonly FieldInfo RtrIndexField = AccessTools.Field(typeof(ReadyToReset), "index");
     private static readonly FieldInfo RtrCcField = AccessTools.Field(typeof(ReadyToReset), "cc");
     private static readonly FieldInfo RtrCharacterField = AccessTools.Field(typeof(ReadyToReset), "character");
+    private static readonly MethodInfo RtrDisableRaceGuiMethod = AccessTools.Method(typeof(ReadyToReset), "DisableRaceGUI");
+    private static readonly MethodInfo RtrSetLocalDeadResultsMethod = AccessTools.Method(typeof(ReadyToReset), "SetLocalDeadResults", new[] { typeof(string) });
     private static readonly FieldInfo RtrAllTriggersField = AccessTools.Field(typeof(ReadyToReset), "allTriggers");
     private static readonly FieldInfo RtrFinishedField = AccessTools.Field(typeof(ReadyToReset), "finished");
     private static readonly FieldInfo RtrActuallyFinishedField = AccessTools.Field(typeof(ReadyToReset), "actuallyFinished");
@@ -211,6 +215,8 @@ public class Plugin : BaseUnityPlugin
         EndingRoundNow = false;
         QuittingNow = false;
         _finalRoundSoundTriggered = false;
+        ResultsAlreadyFinalized = false;
+        _endingRoundStartedAt = 0f;
         RoundTimeRemaining = 0f;
         BestTimes.Clear();
         FinishCounts.Clear();
@@ -220,6 +226,7 @@ public class Plugin : BaseUnityPlugin
         LastRespawnTime.Clear();
         LoggedDeathForCurrentLife.Clear();
         CachedCarColliders.Clear();
+        StabilityModule.ClearFans();
         _loggedCameraResetDiag = false;
         HideGameplayHud();
         FinalRoundAudioModule.Stop();
@@ -486,6 +493,8 @@ public class Plugin : BaseUnityPlugin
         EndingRoundNow = false;
         QuittingNow = false;
         _finalRoundSoundTriggered = false;
+        ResultsAlreadyFinalized = false;
+        _endingRoundStartedAt = 0f;
         OvertimeLockedOut.Clear();
         OvertimeLockReason.Clear();
         ProfilerModule.ResetForNewRound();
@@ -629,6 +638,7 @@ public class Plugin : BaseUnityPlugin
         OvertimeActive = false;
         EndingRoundNow = true;
         RoundActive = false;
+        _endingRoundStartedAt = Time.unscaledTime;
         FinalRoundAudioModule.Stop();
 
         Log.LogInfo($"[Phase 8] Ending Time Attack round ({reason}). Writing best times...");
@@ -665,10 +675,10 @@ public class Plugin : BaseUnityPlugin
             || (PlayerManager.Instance != null && PlayerManager.Instance.currentOpenSettingsMenu != null))
             return;
 
-        // Allow pressing F9 a second time (in addition to Reset) once results are ready after TIME'S UP!
+        // Allow pressing F9 a second time (after a short 0.8s debounce) once results are ready after TIME'S UP!
         if (EndingRoundNow && !IsRoundEndCheck2(master))
         {
-            if (master.allowDoingResultsScreen && Input.GetKeyDown(KeyCode.F9) && GmEndRound2Method != null)
+            if (master.allowDoingResultsScreen && (Time.unscaledTime - _endingRoundStartedAt) >= 0.8f && Input.GetKeyDown(KeyCode.F9) && GmEndRound2Method != null)
             {
                 if (GmEndRound2Method.Invoke(master, null) is IEnumerator routine)
                 {
@@ -772,9 +782,14 @@ public class Plugin : BaseUnityPlugin
             if (rtr != null)
             {
                 rtr.ready = true;
+                rtr.GetRidOfTimeOutTicker();
+                RtrDisableRaceGuiMethod?.Invoke(rtr, null);
                 var dmg = RtrCharacterField?.GetValue(rtr) as DamageCharacterScript ?? car?.cc?.damageDuge;
                 if (dmg != null)
+                {
                     dmg.KillCharacter(true, "FinalRunReset", DamageCharacterScript.DeathReasonEnum.Gameplay_Crashed);
+                    RtrSetLocalDeadResultsMethod?.Invoke(rtr, new object[] { dmg.GetDeathReasonString(DamageCharacterScript.DeathReasonEnum.Gameplay_Crashed) });
+                }
                 rtr.enabled = false;
             }
             else if (car?.cc?.damageDuge != null)
@@ -1282,6 +1297,11 @@ public class Plugin : BaseUnityPlugin
             }
             oldCar.cc.SetZeepkistState(noStarts ? (byte)3 : (byte)0, "SplitScreenTimeAttack", playSound: false);
 
+            // Full subsystem cleanup: Fans, stray FixedJoints, DamageCarScript coroutines, wheels, steering,
+            // AntiRoll, RotateDragOnBrake, Slipstream/MaxSpeed, skidmarks, particles, grind sparks, FastIsZoom.
+            CachedCarColliders.TryGetValue(i, out var myCols);
+            StabilityModule.ResetCarSubsystems(oldCar, myCols, noStarts);
+
             ResetCameraInstant(oldCar, spawn, snap, oldPos, rotDelta, noStarts);
             Physics.SyncTransforms();
 
@@ -1326,6 +1346,8 @@ public class Plugin : BaseUnityPlugin
             PlayerScreenPointer fastScreen = master.PlayerScreensUI.GetScreen(i);
             if (fastScreen != null)
             {
+                if (fastScreen.CPpanel != null) fastScreen.CPpanel.enabled = true;
+                if (fastScreen.CPimage != null) fastScreen.CPimage.enabled = true;
                 fastScreen.timeoutTimer.rectTransform.gameObject.SetActive(false);
                 fastScreen.timeoutText.rectTransform.gameObject.SetActive(false);
                 fastScreen.splitTimePanel.gameObject.SetActive(false);
@@ -1607,14 +1629,20 @@ internal static class Patch_SetLocalResults
 [HarmonyPatch(typeof(GameMaster), "GetResults2")]
 internal static class Patch_GameMaster_GetResults2
 {
-    private static void Prefix(GameMaster __instance)
+    private static bool Prefix(GameMaster __instance)
     {
         if (!Plugin.IsSplitScreenTimeAttack())
-            return;
+            return true;
 
-        // Guarantee the scoreboard ALWAYS displays each player's exact PB (matched by playerNum),
-        // even if a late run/timeout/reset modified master.playerResults after round end!
+        // Prevent double-execution (DoSplitScreenLogic unconditionally adds championship points!)
+        if (Plugin.ResultsAlreadyFinalized)
+            return false;
+        Plugin.ResultsAlreadyFinalized = true;
+
+        // Guarantee the scoreboard ALWAYS displays each player's exact PB (matched by playerNum)
+        // AND racepoints = master.racePoints (required by DefaultRaceComparer & OpenResultScreen WinLastGame).
         Plugin.ApplyBestTimesToResults(__instance, "GetResults2");
+        return true;
     }
 }
 
