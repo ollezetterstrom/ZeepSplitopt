@@ -31,8 +31,13 @@ public class Plugin : BaseUnityPlugin
     internal static readonly Dictionary<int, float> CurrentRunFrozenTime = new();
     internal static float RoundTimeRemaining;
     internal static bool RoundActive;
+    internal static bool OvertimeActive;
     internal static bool EndingRoundNow;
     internal static bool QuittingNow;
+    private static bool _finalRoundSoundTriggered;
+
+    internal static readonly HashSet<int> OvertimeLockedOut = new();
+    internal static readonly Dictionary<int, string> OvertimeLockReason = new();
 
     private static readonly Dictionary<int, float> LastRespawnTime = new();
     private static readonly HashSet<int> LoggedDeathForCurrentLife = new();
@@ -58,6 +63,7 @@ public class Plugin : BaseUnityPlugin
     private static readonly FieldInfo RtrMasterField = AccessTools.Field(typeof(ReadyToReset), "master");
     private static readonly FieldInfo RtrIndexField = AccessTools.Field(typeof(ReadyToReset), "index");
     private static readonly FieldInfo RtrCcField = AccessTools.Field(typeof(ReadyToReset), "cc");
+    private static readonly FieldInfo RtrCharacterField = AccessTools.Field(typeof(ReadyToReset), "character");
     private static readonly FieldInfo RtrAllTriggersField = AccessTools.Field(typeof(ReadyToReset), "allTriggers");
     private static readonly FieldInfo RtrFinishedField = AccessTools.Field(typeof(ReadyToReset), "finished");
     private static readonly FieldInfo RtrActuallyFinishedField = AccessTools.Field(typeof(ReadyToReset), "actuallyFinished");
@@ -132,6 +138,7 @@ public class Plugin : BaseUnityPlugin
     private static readonly FieldInfo RtrInvertSteerStrField = AccessTools.Field(typeof(ReadyToReset), "invertSteeringString");
     private static readonly FieldInfo RtrInvertArmsStrField = AccessTools.Field(typeof(ReadyToReset), "invertArmsUpString");
     private static readonly FieldInfo RtrSplitCoroutineField = AccessTools.Field(typeof(ReadyToReset), "splitCorotuine");
+    private static readonly FieldInfo RtrSteeringCoroutineField = AccessTools.Field(typeof(ReadyToReset), "steeringCoroutine");
 
     private sealed class LimbPose
     {
@@ -149,6 +156,8 @@ public class Plugin : BaseUnityPlugin
         public Vector3 GuideRbLocalPos;
         public Quaternion GuideRbLocalRot;
         public bool HasGuideRbPose;
+        public int SpawnCameraState;
+        public bool SpawnIsFirstPerson;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SetupCar, CarResetSnapshot> CarSnapshots = new();
@@ -173,6 +182,8 @@ public class Plugin : BaseUnityPlugin
         PerformanceEnabled = Config.Bind("Performance", "Enabled", true, "Enable split-screen optimizations (zero-alloc LOD traversal, etc.).");
         AdaptiveQualityEnabled = Config.Bind("Performance", "AdaptiveQuality", true, "Automatically scale shadow distance & LOD bias to hold TargetFps in split-screen.");
         TargetFps = Config.Bind("Performance", "TargetFps", 60f, "Target frame rate for Adaptive Quality.");
+        PlayerNamesModule.Init(Config);
+        FinalRoundAudioModule.Init(this, Config);
 
         _harmony = new Harmony("local.zeepkist.splitscreentimeattack");
         _harmony.PatchAll();
@@ -187,25 +198,31 @@ public class Plugin : BaseUnityPlugin
 
     private static void OnActiveSceneChanged(Scene oldScene, Scene newScene)
     {
+        PlayerNamesModule.ClearOverlay();
         ClearRoundState($"scene changed -> {newScene.name}");
     }
 
     internal static void ClearRoundState(string reason)
     {
-        bool hadState = RoundActive || EndingRoundNow || ActiveMaster != null || BestTimes.Count > 0;
+        bool hadState = RoundActive || OvertimeActive || EndingRoundNow || ActiveMaster != null || BestTimes.Count > 0;
         ActiveMaster = null;
         RoundActive = false;
+        OvertimeActive = false;
         EndingRoundNow = false;
         QuittingNow = false;
+        _finalRoundSoundTriggered = false;
         RoundTimeRemaining = 0f;
         BestTimes.Clear();
         FinishCounts.Clear();
         CurrentRunFrozenTime.Clear();
+        OvertimeLockedOut.Clear();
+        OvertimeLockReason.Clear();
         LastRespawnTime.Clear();
         LoggedDeathForCurrentLife.Clear();
         CachedCarColliders.Clear();
         _loggedCameraResetDiag = false;
         HideGameplayHud();
+        FinalRoundAudioModule.Stop();
         AdaptiveQualityModule.Restore();
         ProfilerModule.ResetForNewRound();
         if (hadState && Log != null)
@@ -356,7 +373,7 @@ public class Plugin : BaseUnityPlugin
             GameObject badge = CreateUIObject($"PB_Badge_P{i + 1}", _hudRoot.transform);
             RectTransform brt = badge.GetComponent<RectTransform>();
             brt.pivot = new Vector2(0f, 0f);
-            brt.sizeDelta = new Vector2(260f, 54f);
+            brt.sizeDelta = new Vector2(280f, 76f);
 
             TextMeshProUGUI tmp = badge.AddComponent<TextMeshProUGUI>();
             ApplyNativeStyle(tmp);
@@ -364,7 +381,7 @@ public class Plugin : BaseUnityPlugin
             tmp.fontStyle = FontStyles.Bold;
             tmp.color = Color.white;
             tmp.enableAutoSizing = true;
-            tmp.fontSizeMin = 14f;
+            tmp.fontSizeMin = 13f;
             tmp.fontSizeMax = 24f;
             tmp.raycastTarget = false;
 
@@ -435,6 +452,12 @@ public class Plugin : BaseUnityPlugin
             snap.HasGuideRbPose = true;
         }
 
+        if (car.cc?.cameraManager != null)
+        {
+            snap.SpawnCameraState = car.cc.cameraManager.currentCameraState;
+            snap.SpawnIsFirstPerson = car.cc.cameraManager.isFirstPerson;
+        }
+
         return snap;
     }
 
@@ -459,8 +482,12 @@ public class Plugin : BaseUnityPlugin
         _loggedCameraResetDiag = false;
         RoundTimeRemaining = Mathf.Max(10f, RoundDurationSeconds.Value);
         RoundActive = IsSplitScreenTimeAttack();
+        OvertimeActive = false;
         EndingRoundNow = false;
         QuittingNow = false;
+        _finalRoundSoundTriggered = false;
+        OvertimeLockedOut.Clear();
+        OvertimeLockReason.Clear();
         ProfilerModule.ResetForNewRound();
 
         EnsureHud();
@@ -483,6 +510,11 @@ public class Plugin : BaseUnityPlugin
     internal static void RecordPlayerFinish(int playerIndex, float time)
     {
         if (playerIndex < 0 || time <= 0f) return;
+
+        // If finishing during overtime, lock them out so final scoreboard waits only for remaining racers.
+        if (OvertimeActive)
+            LockOutOvertimePlayer(ActiveMaster, playerIndex, "FINISHED");
+
         if (ActiveMaster != null && playerIndex < ActiveMaster.playerResults.Count)
         {
             if (ActiveMaster.playerResults[playerIndex].racepoints < ActiveMaster.racePoints)
@@ -507,30 +539,100 @@ public class Plugin : BaseUnityPlugin
         }
     }
 
+    internal static void LockOutOvertimePlayer(GameMaster master, int playerIndex, string reason)
+    {
+        if (playerIndex < 0) return;
+        if (OvertimeLockedOut.Add(playerIndex))
+        {
+            OvertimeLockReason[playerIndex] = reason;
+            if (master != null && playerIndex < master.PlayersReady.Count && master.PlayersReady[playerIndex] != null)
+            {
+                ReadyToReset rtr = master.PlayersReady[playerIndex];
+                rtr.GetRidOfTimeOutTicker();
+                if (reason == "DONE" && rtr.ticker != null)
+                    rtr.ticker.what_tick = false;
+            }
+            Log.LogInfo($"[Overtime] Player {playerIndex + 1} locked out ({reason})");
+        }
+    }
+
+    internal static void EnterOvertime(GameMaster master, string reason)
+    {
+        if (master == null || OvertimeActive || EndingRoundNow || master.GetRoundEnded())
+            return;
+
+        RoundActive = false;
+        OvertimeActive = true;
+        OvertimeLockedOut.Clear();
+        OvertimeLockReason.Clear();
+
+        int count = Mathf.Min(master.PlayersReady.Count, master.carSetups.Count);
+        for (int i = 0; i < count; i++)
+        {
+            ReadyToReset rtr = master.PlayersReady[i];
+            SetupCar car = master.carSetups[i];
+            if (rtr == null || car == null || car.cc == null)
+            {
+                LockOutOvertimePlayer(master, i, "DONE");
+                continue;
+            }
+
+            bool isFinished = (RtrFinishedField != null && (bool)RtrFinishedField.GetValue(rtr))
+                || (RtrActuallyFinishedField != null && (bool)RtrActuallyFinishedField.GetValue(rtr));
+            if (isFinished)
+                LockOutOvertimePlayer(master, i, "FINISHED");
+            else if (car.cc.GetDead())
+                LockOutOvertimePlayer(master, i, "CRASHED");
+        }
+
+        int stillRacing = Mathf.Max(0, count - OvertimeLockedOut.Count);
+        Log.LogInfo($"[Overtime] Entered FINAL RUN ({reason}) — {stillRacing}/{count} still racing");
+
+        if (stillRacing == 0)
+            TriggerEndRound(master, "no players still racing");
+        else if (!_finalRoundSoundTriggered)
+        {
+            _finalRoundSoundTriggered = true;
+            FinalRoundAudioModule.Play();
+        }
+    }
+
+    internal static void ApplyBestTimesToResults(GameMaster master, string source)
+    {
+        if (master?.playerResults == null) return;
+        for (int j = 0; j < master.playerResults.Count; j++)
+        {
+            var res = master.playerResults[j];
+            if (res == null) continue;
+            // Match by res.playerNum (NOT list index!) so sorted/reordered lists never mix up players.
+            int pIdx = res.playerNum;
+            if (BestTimes.TryGetValue(pIdx, out float pb) && pb > 0f)
+            {
+                res.SetTime(pb);
+                res.racepoints = master.racePoints;
+                Log.LogInfo($"[Scoreboard:{source}] P{pIdx + 1} ({PlayerNamesModule.GetEffectiveName(pIdx)}) = {FormatTime(pb)}");
+            }
+            else
+            {
+                res.SetTime(0f);
+                res.racepoints = 0;
+                Log.LogInfo($"[Scoreboard:{source}] P{pIdx + 1} ({PlayerNamesModule.GetEffectiveName(pIdx)}) = DNF");
+            }
+        }
+    }
+
     internal static void TriggerEndRound(GameMaster master, string reason)
     {
         if (master == null || EndingRoundNow || master.GetRoundEnded())
             return;
 
+        OvertimeActive = false;
         EndingRoundNow = true;
         RoundActive = false;
+        FinalRoundAudioModule.Stop();
 
         Log.LogInfo($"[Phase 8] Ending Time Attack round ({reason}). Writing best times...");
-
-        for (int i = 0; i < master.playerResults.Count; i++)
-        {
-            if (BestTimes.TryGetValue(i, out float pb) && pb > 0f)
-            {
-                master.playerResults[i].SetTime(pb);
-                master.playerResults[i].racepoints = master.racePoints;
-                Log.LogInfo($"[Phase 8] Final P{i + 1}: {FormatTime(pb)}");
-            }
-            else
-            {
-                master.playerResults[i].SetTime(0f);
-                Log.LogInfo($"[Phase 8] Final P{i + 1}: DNF");
-            }
-        }
+        ApplyBestTimesToResults(master, "EndRound");
 
         for (int i = 0; i < master.PlayersReady.Count; i++)
         {
@@ -577,14 +679,68 @@ public class Plugin : BaseUnityPlugin
             return;
         }
 
+        // Overtime ("FINAL RUN!"): players may finish their current run, NO respawns allowed.
+        // Round only ends when ALL players are finished/dead/done, or F9 is pressed again.
+        if (OvertimeActive && !master.GetRoundEnded())
+        {
+            if (Input.GetKeyDown(KeyCode.F9))
+            {
+                TriggerEndRound(master, "F9 skipped overtime");
+                return;
+            }
+
+            int otCount = Mathf.Min(master.PlayersReady.Count, master.carSetups.Count);
+            for (int i = 0; i < otCount; i++)
+            {
+                if (OvertimeLockedOut.Contains(i)) continue;
+
+                ReadyToReset rtr = master.PlayersReady[i];
+                SetupCar car = master.carSetups[i];
+                if (rtr == null || car == null || car.cc == null)
+                {
+                    LockOutOvertimePlayer(master, i, "DONE");
+                    continue;
+                }
+
+                bool isFinished = (RtrFinishedField != null && (bool)RtrFinishedField.GetValue(rtr))
+                    || (RtrActuallyFinishedField != null && (bool)RtrActuallyFinishedField.GetValue(rtr));
+                if (isFinished)
+                {
+                    LockOutOvertimePlayer(master, i, "FINISHED");
+                }
+                else if (car.cc.GetDead())
+                {
+                    LockOutOvertimePlayer(master, i, "CRASHED");
+                }
+                else if (car.cc.ResetAction != null && car.cc.ResetAction.buttonDown && !rtr.photomodeIsActiveSoDontKillManually)
+                {
+                    // Pressing Reset during final round kills the player (no respawn!).
+                    KillPlayerForOvertime(master, i, rtr, car);
+                }
+            }
+
+            if (OvertimeLockedOut.Count >= otCount)
+            {
+                TriggerEndRound(master, "all players done in overtime");
+            }
+            return;
+        }
+
         if (master.GetRoundEnded() || !RoundActive)
             return;
 
         RoundTimeRemaining = Mathf.Max(0f, RoundTimeRemaining - Time.deltaTime);
 
+        // Start the final round voice line 0.5s early so it hits right on "00:00 / FINAL RUN!"
+        if (!_finalRoundSoundTriggered && RoundTimeRemaining <= 0.5f && RoundTimeRemaining > 0f)
+        {
+            _finalRoundSoundTriggered = true;
+            FinalRoundAudioModule.Play();
+        }
+
         if (Input.GetKeyDown(KeyCode.F9) || RoundTimeRemaining <= 0f)
         {
-            TriggerEndRound(master, Input.GetKeyDown(KeyCode.F9) ? "F9 pressed" : "timer expired");
+            EnterOvertime(master, Input.GetKeyDown(KeyCode.F9) ? "F9 pressed" : "timer expired");
             return;
         }
 
@@ -609,10 +765,36 @@ public class Plugin : BaseUnityPlugin
         }
     }
 
+    private static void KillPlayerForOvertime(GameMaster master, int playerIndex, ReadyToReset rtr, SetupCar car)
+    {
+        try
+        {
+            if (rtr != null)
+            {
+                rtr.ready = true;
+                var dmg = RtrCharacterField?.GetValue(rtr) as DamageCharacterScript ?? car?.cc?.damageDuge;
+                if (dmg != null)
+                    dmg.KillCharacter(true, "FinalRunReset", DamageCharacterScript.DeathReasonEnum.Gameplay_Crashed);
+                rtr.enabled = false;
+            }
+            else if (car?.cc?.damageDuge != null)
+            {
+                car.cc.damageDuge.KillCharacter(true, "FinalRunReset", DamageCharacterScript.DeathReasonEnum.Gameplay_Crashed);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log?.LogWarning($"[Overtime] KillPlayerForOvertime failed for P{playerIndex + 1}: {ex.Message}");
+        }
+        LockOutOvertimePlayer(master, playerIndex, "CRASHED");
+    }
+
     private void LateUpdate()
     {
+        PlayerNamesModule.TickOverlay();
         ProfilerModule.Tick();
         bool pausedOrMenu = ShouldHideHud(ActiveMaster);
+        FinalRoundAudioModule.SetPaused(pausedOrMenu);
         bool inSplitScreenRace = ActiveMaster != null
             && !ActiveMaster.GetRoundEnded()
             && !pausedOrMenu
@@ -622,9 +804,10 @@ public class Plugin : BaseUnityPlugin
 
         bool enabledNow = IsSplitScreenTimeAttack();
         bool showActiveTimer = enabledNow && RoundActive && ActiveMaster != null && !ActiveMaster.GetRoundEnded();
+        bool showOvertimeBanner = enabledNow && OvertimeActive && ActiveMaster != null && !ActiveMaster.GetRoundEnded();
         bool showTimesUpBanner = enabledNow && EndingRoundNow && ActiveMaster != null && !IsRoundEndCheck2(ActiveMaster);
 
-        if ((!showActiveTimer && !showTimesUpBanner) || pausedOrMenu)
+        if ((!showActiveTimer && !showOvertimeBanner && !showTimesUpBanner) || pausedOrMenu)
         {
             HideGameplayHud();
             return;
@@ -644,13 +827,22 @@ public class Plugin : BaseUnityPlugin
                 _timerSubText.text = "Finalizing results...";
             _timerSubText.color = Color.white;
         }
+        else if (showOvertimeBanner)
+        {
+            int totalPlayers = Mathf.Min(ActiveMaster.PlayersReady.Count, ActiveMaster.carSetups.Count);
+            int remaining = Mathf.Max(0, totalPlayers - OvertimeLockedOut.Count);
+            _timerMainText.text = "FINAL RUN!";
+            _timerMainText.color = AccentGold;
+            _timerSubText.text = $"{remaining} racing  •  No respawns  •  F9: End";
+            _timerSubText.color = Color.white;
+        }
         else
         {
             int mins = Mathf.FloorToInt(RoundTimeRemaining / 60f);
             int secs = Mathf.FloorToInt(RoundTimeRemaining % 60f);
             _timerMainText.text = $"{mins:00}:{secs:00}";
             _timerMainText.color = RoundTimeRemaining <= 15f ? AccentGold : Color.white;
-            _timerSubText.text = "TIME ATTACK  •  F9: End Round";
+            _timerSubText.text = "TIME ATTACK  •  F9: Final Run";
             _timerSubText.color = AccentGold;
         }
 
@@ -683,11 +875,27 @@ public class Plugin : BaseUnityPlugin
             brt.anchoredPosition = new Vector2(22f, 118f);
 
             ReadyToReset rtr = i < ActiveMaster.PlayersReady.Count ? ActiveMaster.PlayersReady[i] : null;
+            string pName = (mgr.playersNames != null && i < mgr.playersNames.Count && !string.IsNullOrEmpty(mgr.playersNames[i]))
+                ? mgr.playersNames[i]
+                : PlayerNamesModule.GetEffectiveName(i);
             string liveStr = CurrentRunFrozenTime.TryGetValue(i, out float frozenTime)
                 ? $"<color=#7DFF8A>{FormatTime(frozenTime)}</color>"
                 : ((rtr != null && rtr.ticker != null) ? FormatTime(rtr.ticker.GetTicker()) : "--:--.---");
             string pbStr = BestTimes.TryGetValue(i, out float pb) ? FormatTime(pb) : "--:--.---";
-            _pbTexts[i].text = $"{liveStr}\n<color=#FFE44D>PB {pbStr}</color>";
+            string statusTag = "";
+            if (showOvertimeBanner)
+            {
+                if (OvertimeLockReason.TryGetValue(i, out string reason))
+                {
+                    string col = reason == "FINISHED" ? "#7DFF8A" : (reason == "CRASHED" ? "#FF7070" : "#B8C4D8");
+                    statusTag = $"  <color={col}>{reason}</color>";
+                }
+                else
+                {
+                    statusTag = "  <color=#FFE44D>FINAL</color>";
+                }
+            }
+            _pbTexts[i].text = $"<size=72%><color=#D8E8FF>{pName}</color>{statusTag}</size>\n{liveStr}\n<color=#FFE44D>PB {pbStr}</color>";
         }
     }
 
@@ -817,7 +1025,16 @@ public class Plugin : BaseUnityPlugin
 
         if (car.cc != null && car.cc.cameraManager != null)
         {
-            car.cc.cameraManager.lookingBack = false;
+            var cm = car.cc.cameraManager;
+            cm.lookingBack = false;
+            int targetCam = snap != null ? snap.SpawnCameraState : 0;
+            bool targetFp = snap != null && snap.SpawnIsFirstPerson;
+            cm.cameraBeforeParaglider = targetCam;
+            if (cm.currentCameraState != targetCam || cm.isFirstPerson != targetFp)
+            {
+                cm.SetCameraActive(targetCam, rememberChangeForReset: false, showMessage: false);
+                cm.isFirstPerson = targetFp;
+            }
         }
 
         CameraGuideFollower primaryFollower = snap?.Follower ?? car.cc?.cameraManager?.follower;
@@ -916,7 +1133,7 @@ public class Plugin : BaseUnityPlugin
         if (master == null || i < 0 || i >= master.carSetups.Count || i >= master.PlayersReady.Count)
             return;
 
-        if (master.IsRestartDebounce("TimeAttackRespawn") || master.GetRoundEnded() || EndingRoundNow)
+        if (master.IsRestartDebounce("TimeAttackRespawn") || master.GetRoundEnded() || EndingRoundNow || OvertimeActive)
             return;
 
         float now = Time.unscaledTime;
@@ -1022,10 +1239,11 @@ public class Plugin : BaseUnityPlugin
             ReviveWheelIfDead(oldCar.damageLR);
             ResetDamageCarState(oldCar.damageCarScript, spawn.position);
 
-            // Reset New_ControlCar state (monorail, inverted controls, velocity cache, paraglider/state)
+            // Reset New_ControlCar state (monorail, inverted controls, steering limit, booster/slow/fan/fly, velocity cache, paraglider/state)
             oldCar.cc.RemoveMonorailJoint();
             oldCar.cc.invertSteering = false;
             oldCar.cc.invertBraking = false;
+            oldCar.cc.SetSteerLimit(1f, doMessage: false);
             oldCar.cc.lerpedSteering = 0f;
             oldCar.cc.hornTicker = 0f;
             oldCar.cc.isHorning = false;
@@ -1033,6 +1251,28 @@ public class Plugin : BaseUnityPlugin
             CcLocalAngVelField?.SetValue(oldCar.cc, Vector3.zero);
             CcPrevLocalVelField?.SetValue(oldCar.cc, Vector3.zero);
             CcOnMonorailField?.SetValue(oldCar.cc, false);
+
+            if (oldCar.cc.boosterPointer != null)
+            {
+                var bp = oldCar.cc.boosterPointer;
+                bp.isBoosting = false;
+                bp.isSlowing = false;
+                bp.isBoosting_any = false;
+                bp.isFanning = false;
+                bp.isFeathering = false;
+                bp.isBoosting_Omni = false;
+                bp.isFlying = false;
+                if (bp.fanTrails != null)
+                {
+                    for (int t = 0; t < bp.fanTrails.Count; t++)
+                        bp.fanTrails[t]?.Clear();
+                }
+            }
+
+            // Clear any stray trails on the car (boosters, wind, paraglider, fans) so nothing streaks across the map
+            var trails = oldCar.GetComponentsInChildren<TrailRenderer>(true);
+            for (int t = 0; t < trails.Length; t++)
+                trails[t]?.Clear();
 
             if (oldCar.cc.paraglider != null)
             {
@@ -1063,6 +1303,11 @@ public class Plugin : BaseUnityPlugin
                 oldRtr.StopCoroutine(splitCo);
                 RtrSplitCoroutineField.SetValue(oldRtr, null);
             }
+            if (RtrSteeringCoroutineField?.GetValue(oldRtr) is Coroutine steerCo)
+            {
+                oldRtr.StopCoroutine(steerCo);
+                RtrSteeringCoroutineField.SetValue(oldRtr, null);
+            }
 
             if (i < master.playerResults.Count)
             {
@@ -1085,6 +1330,9 @@ public class Plugin : BaseUnityPlugin
                 fastScreen.timeoutText.rectTransform.gameObject.SetActive(false);
                 fastScreen.splitTimePanel.gameObject.SetActive(false);
                 fastScreen.invertSteerMessagePanel.gameObject.SetActive(false);
+                fastScreen.inverseSteeringIcon?.gameObject.SetActive(false);
+                fastScreen.inverseBrakingIcon?.gameObject.SetActive(false);
+                if (fastScreen.steeringLimitText != null) fastScreen.steeringLimitText.text = "";
                 fastScreen.invertSteeringMessage.text = "";
                 fastScreen.velocity.text = "";
                 fastScreen.resultCheckpoints.text = "";
@@ -1356,6 +1604,20 @@ internal static class Patch_SetLocalResults
     }
 }
 
+[HarmonyPatch(typeof(GameMaster), "GetResults2")]
+internal static class Patch_GameMaster_GetResults2
+{
+    private static void Prefix(GameMaster __instance)
+    {
+        if (!Plugin.IsSplitScreenTimeAttack())
+            return;
+
+        // Guarantee the scoreboard ALWAYS displays each player's exact PB (matched by playerNum),
+        // even if a late run/timeout/reset modified master.playerResults after round end!
+        Plugin.ApplyBestTimesToResults(__instance, "GetResults2");
+    }
+}
+
 [HarmonyPatch(typeof(ReadyToReset), "Update")]
 internal static class Patch_ReadyToReset_Update
 {
@@ -1370,9 +1632,17 @@ internal static class Patch_ReadyToReset_Update
 
         New_ControlCar cc = Plugin.GetCC(__instance);
         if (cc != null
+            && cc.ResetAction != null
             && cc.ResetAction.buttonDown
             && !__instance.photomodeIsActiveSoDontKillManually
             && master.carSetups.Count > 1)
+        {
+            return false;
+        }
+
+        // During overtime, prevent locked-out players from respawning via vanilla ReadyToReset.
+        int idx = Plugin.GetIndex(__instance);
+        if (Plugin.OvertimeActive && Plugin.OvertimeLockedOut.Contains(idx))
         {
             return false;
         }

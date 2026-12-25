@@ -144,6 +144,39 @@ internal static class LodOptimizerModule
         return 0;
     }
 
+    private static void ApplyLodMesh(CustomLOD lod, int tier)
+    {
+        if (lod.currentLOD == tier) return;
+        lod.currentLOD = tier;
+        var meshes = lod.meshes;
+        for (int m = 0; m < meshes.Count; m++)
+        {
+            CustomLODObject obj = meshes[m];
+            if (obj == null || obj.IsMeshRendererNull() || obj.filter == null) continue;
+            Mesh target = tier switch
+            {
+                0 => obj.LOD_0,
+                1 => obj.LOD_1,
+                2 => obj.LOD_2,
+                _ => obj.LOD_3
+            };
+            obj.filter.sharedMesh = target;
+        }
+    }
+
+    private static void ApplyLodShadows(CustomLOD lod, int mode)
+    {
+        ShadowCastingMode target = (ShadowCastingMode)mode;
+        var meshes = lod.meshes;
+        for (int m = 0; m < meshes.Count; m++)
+        {
+            CustomLODObject obj = meshes[m];
+            if (obj == null || obj.IsMeshRendererNull()) continue;
+            if (obj.renderer.shadowCastingMode != target)
+                obj.renderer.shadowCastingMode = target;
+        }
+    }
+
     public static bool RunOptimizedUpdate(LODManager mgr)
     {
         if (!Plugin.PerformanceEnabled.Value)
@@ -184,18 +217,18 @@ internal static class LodOptimizerModule
                 LodCache cache = LodCaches.GetOrCreateValue(lod);
                 if (!cache.Initialized)
                 {
-                    lod.GiveLODManager(mgr);
+                    // Older Zeepkist builds (e.g. v2025.02.18) have no CustomLOD.GiveLODManager method or field.
                 }
 
                 float dist = ComputeFastDistance(lod, cache, viewers, legacyScale);
 
-                // Mesh LOD: skip calling DoLODMesh when the tier hasn't changed!
+                // Mesh LOD: skip touching filters when the tier hasn't changed!
                 if (!lod.onlyDoShadows)
                 {
                     int tier = ComputeLodTier(dist, settings);
                     if (!cache.Initialized || cache.LastLodTier != tier || lod.currentLOD != tier)
                     {
-                        lod.DoLODMesh(dist);
+                        ApplyLodMesh(lod, tier);
                         TotalMeshUpdates++;
                         cache.LastLodTier = tier;
                     }
@@ -214,7 +247,7 @@ internal static class LodOptimizerModule
 
                 if (shadowDirty)
                 {
-                    lod.DoLODShadows(dist);
+                    ApplyLodShadows(lod, mode);
                     TotalShadowUpdates++;
                     cache.LastShadowMode = mode;
                     cache.LastMeshCount = lod.meshes.Count;
